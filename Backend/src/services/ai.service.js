@@ -6,6 +6,70 @@ const ai = new GoogleGenAI({
     apiKey: process.env.GOOGLE_GENAI_API_KEY
 })
 
+const PRIMARY_MODEL = process.env.GEMINI_MODEL || "gemini-3.8-flash"
+
+/* comma separated list in .env, e.g. GEMINI_FALLBACK_MODELS=gemini-3.6-flash,gemini-3.5-flash-lite */
+const FALLBACK_MODELS = (process.env.GEMINI_FALLBACK_MODELS || "gemini-3.6-flash,gemini-3.5-flash-lite")
+    .split(",")
+    .map((m) => m.trim())
+    .filter(Boolean)
+
+const MODELS = [PRIMARY_MODEL, ...FALLBACK_MODELS.filter((m) => m !== PRIMARY_MODEL)]
+
+const RETRYABLE_STATUS = [429, 500, 502, 503, 504]
+const MAX_ATTEMPTS = 3
+
+function sleep(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+/* tries each model in order; retries with growing delay when Gemini is busy */
+async function generateWithRetry({ contents, config }) {
+    let lastError
+
+    for (const model of MODELS) {
+        for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+            try {
+                return await ai.models.generateContent({ model, contents, config })
+            } catch (err) {
+                lastError = err
+
+                /* model name invalid / not available -> skip to next model */
+                if (err.status === 404) {
+                    console.warn(`Gemini ${model} not found (404), trying next model`)
+                    break
+                }
+
+                if (!RETRYABLE_STATUS.includes(err.status)) {
+                    throw err
+                }
+
+                console.warn(`Gemini ${model} failed (status ${err.status}), attempt ${attempt}/${MAX_ATTEMPTS}`)
+
+                if (attempt < MAX_ATTEMPTS) {
+                    const delay = 2000 * Math.pow(2, attempt - 1) + Math.floor(Math.random() * 500)
+                    await sleep(delay)
+                }
+            }
+        }
+
+        console.warn(`Switching away from model ${model}`)
+    }
+
+    throw lastError
+}
+
+/* removes ```json fences if the model adds them, then parses */
+function parseJsonResponse(text) {
+    const cleaned = String(text || "")
+        .replace(/^```json\s*/i, "")
+        .replace(/^```\s*/i, "")
+        .replace(/```\s*$/i, "")
+        .trim()
+
+    return JSON.parse(cleaned)
+}
+
 
 const interviewReportSchema = z.object({
     matchScore: z.number().describe("A score between 0 and 100 indicating how well the candidate's profile matches the job describe"),
@@ -15,7 +79,7 @@ const interviewReportSchema = z.object({
         answer: z.string().describe("How to answer this question, what points to cover, what approach to take etc.")
     })).describe("Technical questions that can be asked in the interview along with their intention and how to answer them"),
     behavioralQuestions: z.array(z.object({
-        question: z.string().describe("The technical question can be asked in the interview"),
+        question: z.string().describe("The behavioral question can be asked in the interview"),
         intention: z.string().describe("The intention of interviewer behind asking this question"),
         answer: z.string().describe("How to answer this question, what points to cover, what approach to take etc.")
     })).describe("Behavioral questions that can be asked in the interview along with their intention and how to answer them"),
@@ -39,8 +103,7 @@ async function generateInterviewReport({ resume, selfDescription, jobDescription
                         Job Description: ${jobDescription}
 `
 
-    const response = await ai.models.generateContent({
-        model: "gemini-3.6-flash",
+    const response = await generateWithRetry({
         contents: prompt,
         config: {
             responseMimeType: "application/json",
@@ -48,29 +111,39 @@ async function generateInterviewReport({ resume, selfDescription, jobDescription
         }
     })
 
-    return JSON.parse(response.text)
+    return parseJsonResponse(response.text)
 
 }
 
 
 
 async function generatePdfFromHtml(htmlContent) {
-    const browser = await puppeteer.launch()
-    const page = await browser.newPage();
-    await page.setContent(htmlContent, { waitUntil: "networkidle0" })
-
-    const pdfBuffer = await page.pdf({
-        format: "A4", margin: {
-            top: "20mm",
-            bottom: "20mm",
-            left: "15mm",
-            right: "15mm"
-        }
+    const browser = await puppeteer.launch({
+        headless: true,
+        args: [
+            "--no-sandbox",
+            "--disable-setuid-sandbox",
+            "--disable-dev-shm-usage"
+        ]
     })
 
-    await browser.close()
+    try {
+        const page = await browser.newPage()
+        await page.setContent(htmlContent, { waitUntil: "networkidle0" })
 
-    return pdfBuffer
+        const pdfBuffer = await page.pdf({
+            format: "A4", margin: {
+                top: "20mm",
+                bottom: "20mm",
+                left: "15mm",
+                right: "15mm"
+            }
+        })
+
+        return pdfBuffer
+    } finally {
+        await browser.close()
+    }
 }
 
 async function generateResumePdf({ resume, selfDescription, jobDescription }) {
@@ -92,8 +165,7 @@ async function generateResumePdf({ resume, selfDescription, jobDescription }) {
                         The resume should not be so lengthy, it should ideally be 1-2 pages long when converted to PDF. Focus on quality rather than quantity and make sure to include all the relevant information that can increase the candidate's chances of getting an interview call for the given job description.
                     `
 
-    const response = await ai.models.generateContent({
-        model: "gemini-3.6-flash",
+    const response = await generateWithRetry({
         contents: prompt,
         config: {
             responseMimeType: "application/json",
@@ -101,8 +173,7 @@ async function generateResumePdf({ resume, selfDescription, jobDescription }) {
         }
     })
 
-
-    const jsonContent = JSON.parse(response.text)
+    const jsonContent = parseJsonResponse(response.text)
 
     const pdfBuffer = await generatePdfFromHtml(jsonContent.html)
 

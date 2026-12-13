@@ -40,5 +40,20 @@ app.use("/api/auth", authRouter)
 app.use("/api/interview", interviewRouter)
 
 
+/* global error handler: always reply with JSON */
+app.use((err, req, res, next) => {
+    console.error(err)
+
+    if (err.status === 429 || err.status === 503) {
+        return res.status(503).json({
+            message: "The AI service is busy right now. Please try again in a minute."
+        })
+    }
+
+    res.status(err.status || err.statusCode || 500).json({
+        message: err.message || "Something went wrong on the server."
+    })
+})
+
 
 module.exports = app
